@@ -46,6 +46,10 @@ IPA_VOWELS = set("aeiouɛɔəɪʊy")
 KOKORO_VOWELS = set("ɑɛiOuɔəɪʊAIYWæʌɜ")
 
 DIPHTHONGS = [("aj", "I"), ("ej", "A"), ("oj", "Y"), ("aw", "W")]
+# Glides written with the non-syllabic mark (U+032F), as in Greek ai̯, eu̯, oi̯:
+# always part of a diphthong, whatever follows. Kokoro has no token for the mark.
+NONSYLLABIC = [("ai̯", "I"), ("ei̯", "A"), ("oi̯", "Y"), ("au̯", "W"), ("eu̯", "eu"),
+               ("i̯", "j"), ("u̯", "w"), ("\u032f", "")]
 VOWEL_MAP = {"a": "ɑ", "e": "ɛ", "o": "O", "y": "i"}
 CONSONANT_MAP = {
     "tʃ": "ʧ", "dʒ": "ʤ", "ts": "ʦ",
@@ -76,6 +80,8 @@ def ipa_to_kokoro(ipa: str, rhotic: str = "ɹ") -> str:
     for w in ipa.strip().split():
         w = unicodedata.normalize("NFC", w)
         w = _move_stress(w)
+        for x, y in NONSYLLABIC:
+            w = w.replace(x, y)
         for a, b in DIPHTHONGS:  # glide is a coda: no vowel follows it
             w = re.sub(a + r"(?![.ˈˌ]*[aeiouɛɔəɪʊy])", b, w)
         w = w.replace(".", "")
@@ -195,13 +201,24 @@ def find_matches(text: str, lex: Lexicon) -> List[Token]:
         hit = None
         for n in range(min(MAX_PHRASE_WORDS, len(toks) - i), 0, -1):
             group = toks[i:i + n]
-            # a phrase may not run across inner punctuation (except the last token)
-            if any(t.tail for t in group[:-1]) or any(t.lead for t in group[1:]):
-                continue
             if not all(t.core for t in group):
                 continue
-            entry = lex.lookup([t.core for t in group])
+            # a phrase may not run across inner punctuation (except the last token),
+            # unless the dictionary lists it with those commas as a word or alias
+            # ("Yod, Heh, Vav, Heh" = YHVH): then it is spoken as one name
+            if any(t.lead for t in group[1:]):
+                continue
+            tails = [t.tail for t in group[:-1]]
+            if any(tails):
+                if any(tl not in ("", ",") for tl in tails):
+                    continue
+                words = [t.core + t.tail for t in group[:-1]] + [group[-1].core]
+            else:
+                words = [t.core for t in group]
+            entry = lex.lookup(words)
             if entry:
+                for t in group[:-1]:
+                    t.tail = ""  # inner commas belong to the name: no pause there
                 hit = (n, entry)
                 break
         if hit:

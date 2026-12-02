@@ -82,6 +82,11 @@ def parse_args():
     p.add_argument("--min_tts_words", type=int, default=3)
     p.add_argument("--rhotic", default="ɹ",
                    help="Kokoro phoneme used for r (default ɹ = English r; try ɾ for a tapped r)")
+    p.add_argument("--short_copies", type=int, default=5,
+                   help="times Kokoro repeats a very short piece (a lone letter name); "
+                        "the middle copy is kept (3 = as any other piece)")
+    p.add_argument("--short_sep", default=" ... ",
+                   help="text between those copies (default ' ... ', a real pause)")
     p.add_argument("--dry_run", action="store_true",
                    help="Print chunks, matches and Kokoro phonemes; render nothing")
     return p.parse_args()
@@ -157,7 +162,7 @@ def main():
                  f"pitch ref: {args.pitch_ref}")
 
     # 1. Kokoro: render every dictionary span in one process
-    jobs = []
+    jobs, cuts = [], {}
     for ci, (_, _, segs) in enumerate(plan, 1):
         for si, (kind, plain, markup) in enumerate(segs, 1):
             if kind == "kokoro":
@@ -170,7 +175,9 @@ def main():
         logging.info(f"Kokoro: rendering {len(jobs)} spans...")
         r = subprocess.run([str(KOKORO_PY), str(ROOT / "automation" / "kokoro_render.py"),
                             str(work / "jobs.json"), str(work),
-                            "--voice", args.kokoro_voice, "--speed", str(args.kokoro_speed)],
+                            "--voice", args.kokoro_voice, "--speed", str(args.kokoro_speed),
+                            "--short_copies", str(args.short_copies),
+                            f"--short_sep={args.short_sep}"],
                            capture_output=True, text=True)
         if r.returncode != 0:
             logging.error(r.stderr[-2000:])
@@ -179,6 +186,8 @@ def main():
             if line.startswith("!"):
                 logging.warning(line)
         phon = json.loads((work / "phonemes.json").read_text(encoding="utf-8"))
+        cuts_file = work / "cuts.json"
+        cuts = json.loads(cuts_file.read_text(encoding="utf-8")) if cuts_file.exists() else {}
         for job in jobs:
             logging.info(f"  {job['id']}: {job['markup']}\n      phonemes: {phon.get(job['id'], '')}")
 
@@ -280,6 +289,26 @@ def main():
                                                n_cfm_timesteps=2)
         return out.squeeze(0).cpu().numpy()
 
+    def quietest(y, center, radius_ms=80):
+        """Sample index of the quietest 20 ms near `center`."""
+        r, w = int(SR * radius_ms / 1000), int(SR * 0.02)
+        lo, hi = max(0, center - r), min(len(y) - w, center + r)
+        if hi <= lo:
+            return max(0, min(center, len(y)))
+        pos = range(lo, hi, w // 4)
+        return min(pos, key=lambda k: float(np.mean(y[k:k + w] ** 2))) + w // 2
+
+    def convert_in_context(y_full, a, b, pitch_to):
+        """A very short piece (a lone "Heh,"): VC invents consonants at the edges of
+        a quarter-second clip. Convert the whole Kokoro utterance (the word repeated
+        with pauses) and cut the wanted copy out of the converted audio."""
+        out = convert(y_full, pitch_to)
+        pad = int(SR * VC_PAD_MS / 1000)
+        scale = len(out) / (len(y_full) + 2 * pad)
+        a2 = quietest(out, int((pad + a) * scale))
+        b2 = quietest(out, int((pad + b) * scale))
+        return out[a2:b2] if b2 > a2 else out
+
     # 3. Chunks
     ok = failed = 0
     start = datetime.now()
@@ -306,7 +335,13 @@ def main():
                         if args.pitch_ref == "tts":
                             tts_parts = [p for k, p in pieces if k == "tts"]
                             pitch_to = median_f0(np.concatenate(tts_parts)) if tts_parts else None
-                        y = normalize_loudness(trim(convert(trim(y), pitch_to)), SR, PIECE_LUFS)
+                        jid = f"c{ci:03d}_s{si}"
+                        ctx = work / f"{jid}.ctx.wav"
+                        if jid in cuts and ctx.exists():
+                            conv = convert_in_context(librosa.load(ctx, sr=SR)[0], *cuts[jid], pitch_to)
+                        else:
+                            conv = convert(trim(y), pitch_to)
+                        y = normalize_loudness(trim(conv), SR, PIECE_LUFS)
                     pieces.append((kind, y))
                 parts = []
                 for (kind, y), (_, plain, _) in zip(pieces, segs):
