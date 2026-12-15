@@ -42,16 +42,68 @@ def normalize_loudness(
         # Audio too short or silence, return as-is
         return wav
 
+    # Silent or near-silent audio measures -inf LUFS; normalizing it yields an
+    # infinite gain and NaN samples, which make the LAME encoder abort the
+    # whole process (psymodel.c calc_energy assertion). Leave it untouched.
+    if not np.isfinite(loudness):
+        return wav
+
     # Normalize to target loudness
     try:
         normalized = pyln.normalize.loudness(wav, loudness, target_lufs)
     except (ValueError, ZeroDivisionError):
         return wav
 
-    # Peak limit at -1 dBFS to prevent clipping
+    if not np.all(np.isfinite(normalized)):
+        return wav
+
+    # Loud targets push speech peaks past full scale. A smooth look-ahead
+    # limiter turns those peaks down instead of hard clipping them (clipping
+    # crackles). Limiting lowers loudness a little, so re-measure and repeat.
+    for _ in range(3):
+        if np.abs(normalized).max() <= 10 ** (LIMITER_CEILING_DB / 20) + 1e-6:
+            break
+        normalized = limit_peaks(normalized, sr)
+        try:
+            lufs = meter.integrated_loudness(normalized)
+        except ValueError:
+            break
+        if not np.isfinite(lufs) or abs(lufs - target_lufs) < 0.2:
+            break
+        normalized = normalized * 10 ** ((target_lufs - lufs) / 20)
+
+    # Safety net: never exceed -1 dBFS
     peak_limit = 10 ** (-1.0 / 20)
     normalized = np.clip(normalized, -peak_limit, peak_limit)
     return normalized
+
+
+LIMITER_CEILING_DB = -2.0  # MP3 encoding adds about 1 dB of overshoot
+
+
+def limit_peaks(
+    wav: np.ndarray,
+    sr: int,
+    ceiling_db: float = LIMITER_CEILING_DB,
+    lookahead_ms: float = 5.0,
+    release_ms: float = 80.0,
+) -> np.ndarray:
+    """Look-ahead peak limiter: smooth gain reduction instead of hard clipping."""
+    from scipy.ndimage import maximum_filter1d
+
+    ceiling = 10 ** (ceiling_db / 20)
+    need = np.maximum(1.0, np.abs(wav) / ceiling)
+    if need.max() <= 1.0:
+        return wav
+    la = max(1, int(sr * lookahead_ms / 1000))
+    need = maximum_filter1d(need, size=2 * la + 1)
+    rel = np.exp(-1.0 / (sr * release_ms / 1000))
+    env = np.empty_like(need)
+    e = 1.0
+    for n, v in enumerate(need):  # instant attack (look-ahead), exponential release
+        e = v if v > e else max(v, e * rel + (1 - rel) * v)
+        env[n] = e
+    return np.clip(wav / env, -ceiling, ceiling).astype(wav.dtype)
 
 
 def save_as_mp3(

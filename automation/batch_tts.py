@@ -46,13 +46,13 @@ def set_seed(seed: int):
     np.random.seed(seed)
 
 
-def setup_logging(log_file: Path):
+def setup_logging(log_file: Path, append: bool = False):
     """Configure logging to file and console."""
     logging.basicConfig(
         level=logging.INFO,
         format='%(asctime)s - %(levelname)s - %(message)s',
         handlers=[
-            logging.FileHandler(log_file, mode='w', encoding='utf-8'),
+            logging.FileHandler(log_file, mode='a' if append else 'w', encoding='utf-8'),
             logging.StreamHandler()
         ]
     )
@@ -116,9 +116,9 @@ Examples:
     parser.add_argument(
         '--target_lufs',
         type=float,
-        default=-24.0,
-        help='Target loudness normalization in LUFS (default: -24.0; ~10 dB quieter '
-             'than the old -14.0 streaming level)'
+        default=-16.0,
+        help='Target loudness normalization in LUFS (default: -16.0, podcast level; '
+             'peaks are limited smoothly, so loud targets no longer clip)'
     )
 
     parser.add_argument(
@@ -226,6 +226,20 @@ Examples:
         help='Max generation attempts per chunk when ASR verification fails (default: 3)'
     )
 
+    parser.add_argument(
+        '--resume_dir',
+        type=str,
+        default=None,
+        help='Resume an interrupted run: write into this existing output folder and skip chunks whose audioNN.mp3 already exists'
+    )
+
+    parser.add_argument(
+        '--pause_ms',
+        type=int,
+        default=2000,
+        help='Silence written for pause-only lines such as "..." (no speech is generated for them) (default: 2000)'
+    )
+
     return parser.parse_args()
 
 
@@ -304,14 +318,20 @@ def main():
         sys.exit(1)
 
     # Create output directory based on text filename + timestamp
-    timestamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-    output_name = f"{text_file_path.stem}-{timestamp}"
-    output_dir = output_base_dir / output_name
-    output_dir.mkdir(parents=True, exist_ok=True)
+    if args.resume_dir:
+        output_dir = Path(args.resume_dir)
+        if not output_dir.is_dir():
+            print(f"✗ Error: resume_dir not found: {output_dir}")
+            sys.exit(1)
+    else:
+        timestamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+        output_name = f"{text_file_path.stem}-{timestamp}"
+        output_dir = output_base_dir / output_name
+        output_dir.mkdir(parents=True, exist_ok=True)
 
     # Setup logging
     log_file = output_dir / "output.log"
-    setup_logging(log_file)
+    setup_logging(log_file, append=bool(args.resume_dir))
 
     logging.info("=" * 80)
     logging.info("BATCH TTS PROCESSING")
@@ -389,6 +409,29 @@ def main():
             # Longer pause when the chunk opens a new line/paragraph, shorter
             # pause when it merely continues the same line.
             silence_ms = args.newline_silence_ms if is_para_start else args.sentence_silence_ms
+            mp3_path = output_dir / f"audio{chunk_num:02d}.mp3"
+
+            if args.resume_dir and mp3_path.exists():
+                successful += 1
+                continue
+
+            # Pause-only lines ("...") carry no words: the model returns silence
+            # for them, so write the pause directly instead of synthesizing it.
+            if not any(ch.isalnum() for ch in chunk):
+                try:
+                    save_as_mp3(
+                        torch.zeros(1, int(model.sr * args.pause_ms / 1000)),
+                        model.sr,
+                        str(mp3_path),
+                        target_lufs=args.target_lufs,
+                        bitrate=args.bitrate * 1000,
+                        prepend_silence_ms=silence_ms
+                    )
+                    successful += 1
+                except Exception as e:
+                    failed += 1
+                    logging.error(f"Chunk {chunk_num} (pause) failed: {e}")
+                continue
 
             try:
                 # Generate audio. With ASR verification on, retry until the
@@ -430,7 +473,6 @@ def main():
                 wav = best_wav
 
                 # Save as MP3
-                mp3_path = output_dir / f"audio{chunk_num:02d}.mp3"
                 save_as_mp3(
                     wav,
                     model.sr,
