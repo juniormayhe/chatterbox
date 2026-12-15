@@ -16,7 +16,7 @@
 #   TTS2_DICT=/path/to/pronunciations.tsv tts2 "hello"
 cd "$(dirname "$0")" || exit 1
 
-VOICE="${CHATTERBOX_VOICE:-/Users/junior/Library/CloudStorage/OneDrive-Personal/Negocios/High Magick Practices/voice.mp3}"
+VOICE="${CHATTERBOX_VOICE:-/Users/junior/Library/CloudStorage/OneDrive-Personal/Negocios/High Magick Practices/voice-preview.mp3}"
 DICT="${TTS2_DICT:-/Users/junior/Library/CloudStorage/OneDrive-Personal/Negocios/High Magick Practices/ebook/# IDEAS/pronunciations.tsv}"
 
 if [ -z "$1" ]; then
