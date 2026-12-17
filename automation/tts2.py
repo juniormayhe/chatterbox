@@ -38,7 +38,7 @@ import torch  # noqa: E402
 
 from text_splitter import split_text_with_breaks  # noqa: E402
 from mp3_encoder import save_as_mp3, normalize_loudness  # noqa: E402
-from pronunciation import DEFAULT_DICT, Lexicon, segment  # noqa: E402
+from pronunciation import DEFAULT_DICT, Lexicon, segment, segment_sentences  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
 KOKORO_PY = ROOT / ".venv-kokoro" / "bin" / "python"
@@ -87,6 +87,9 @@ def parse_args():
                         "the middle copy is kept (3 = as any other piece)")
     p.add_argument("--short_sep", default=" ... ",
                    help="text between those copies (default ' ... ', a real pause)")
+    p.add_argument("--whole_sentence", action="store_true",
+                   help="tts3 mode: a sentence with a dictionary word is spoken by Kokoro "
+                        "as a whole, not only the span around the word")
     p.add_argument("--dry_run", action="store_true",
                    help="Print chunks, matches and Kokoro phonemes; render nothing")
     return p.parse_args()
@@ -136,7 +139,8 @@ def main():
     lex = Lexicon(Path(args.dict), rhotic=args.rhotic)
     text = text_file.read_text(encoding="utf-8")
     chunks = split_text_with_breaks(text, max_chars=args.max_chunk_chars)
-    plan = [(chunk, para, segment(chunk, lex, args.min_tts_words)) for chunk, para in chunks]
+    seg = segment_sentences if args.whole_sentence else segment
+    plan = [(chunk, para, seg(chunk, lex, args.min_tts_words)) for chunk, para in chunks]
     n_mixed = sum(1 for *_, segs in plan if any(k == "kokoro" for k, *_ in segs))
 
     if args.dry_run:

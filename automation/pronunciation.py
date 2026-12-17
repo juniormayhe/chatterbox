@@ -337,6 +337,11 @@ def segment(text: str, lex: Lexicon, min_tts_words: int = 3) -> List[Tuple[str, 
                 merged.append([kind, list(group)])
         runs = merged
 
+    return _emit_runs(runs)
+
+
+def _emit_runs(runs: List[List]) -> List[Tuple[str, str, str]]:
+    """Turn [kind, tokens] runs into the (kind, plain_text, extra) list."""
     # Kokoro runs together a list of names ("El, Shaddai, the threefold Qadosh"),
     # so each comma-separated item becomes its own piece; tts2 puts a real pause
     # between pieces.
@@ -373,3 +378,47 @@ def segment(text: str, lex: Lexicon, min_tts_words: int = 3) -> List[Tuple[str, 
         else:
             result.append((kind, plain, ""))
     return result
+
+
+def segment_sentences(text: str, lex: Lexicon, min_tts_words: int = 3) -> List[Tuple[str, str, str]]:
+    """Like segment(), but a sentence that holds a dictionary word goes to Kokoro
+    as a whole (tts3). Sentences without one stay with Chatterbox.
+
+    'say' words (Daath) keep their fixed clip, since Kokoro cannot say them; the
+    rest of their sentence is still Kokoro.
+    """
+    toks = find_matches(text, lex)
+    if not any(t.entry for t in toks):
+        return [("tts", text, "")]
+
+    # one [kind, tokens] group per word or dictionary phrase, tagged by sentence
+    groups: List[List] = []
+    sentence = i = 0
+    while i < len(toks):
+        t = toks[i]
+        group = toks[i:i + max(t.span, 1)]
+        groups.append([_kind(t), list(group), sentence])
+        if _ends_sentence(group):
+            sentence += 1
+        i += max(t.span, 1)
+
+    foreign = {s for kind, _, s in groups if kind != "tts"}
+    runs: List[List] = []
+    for kind, group, s in groups:
+        if kind == "tts" and s in foreign:
+            kind = "kokoro"
+        # Chatterbox runs are whole sentences here, so they may join across a
+        # sentence end; Kokoro runs may not (as in segment())
+        if runs and runs[-1][0] == kind and kind != "clip" and (
+                kind == "tts" or not _ends_sentence(runs[-1][1])):
+            runs[-1][1].extend(group)
+        else:
+            runs.append([kind, list(group)])
+
+    # a very short Chatterbox sentence ("Yes.") beside Kokoro: Chatterbox Turbo
+    # hallucinates on one or two words, so Kokoro takes it too
+    for idx, run in enumerate(runs):
+        if run[0] == "tts" and sum(1 for t in run[1] if t.core) < min_tts_words and any(
+                0 <= j < len(runs) and runs[j][0] in ("kokoro", "clip") for j in (idx - 1, idx + 1)):
+            run[0] = "kokoro"
+    return _emit_runs(runs)
